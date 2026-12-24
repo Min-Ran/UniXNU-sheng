@@ -184,6 +184,35 @@ jobs:
           printf 'user=unixnu\npassword=%s\nchip=%s\n' "$pw" "$chip" | age -r "$RECIPIENT" -o encrypted/account.txt.age
           echo "UNIXNU_LAB_PASSWORD=$pw" >> "$GITHUB_ENV"
           echo "UNIXNU_UNIQUE_CHIP_ID=$chip" >> "$GITHUB_ENV"
+      - name: Verify ARM64 CASP and configure XNU scheduler
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess, re
+          from pathlib import Path
+          script=Path('UniXNU/scripts/build-xnu-4k-baseline.sh')
+          src=script.read_bytes()
+          if hashlib.sha1(b'blob '+str(len(src)).encode()+bytes(1)+src).hexdigest()!='e183de2e2050c651ac761e3e54fd0f4033ce29f1':
+              raise RuntimeError('Unexpected XNU build script version')
+          cc=['xcrun','--sdk','iphoneos','clang','-arch','arm64']
+          flags=['-march=armv8.2-a']
+          macros=subprocess.check_output(cc+flags+['-dM','-E','-x','c','-'],input=b'')
+          if b'#define __ARM_FEATURE_ATOMICS 1' not in macros:
+              raise RuntimeError('ARM LSE missing')
+          if b'#define __ARM_ARCH_8_2__ ' not in macros:
+              flags.append('-D__ARM_ARCH_8_2__=1')
+          test=b'__uint128_t test(__uint128_t *p,__uint128_t a,__uint128_t b){__atomic_compare_exchange_n(p,&a,b,0,0,0);return a;}'
+          asm=subprocess.check_output(cc+flags+['-O2','-S','-x','c','-','-o','-'],input=test)
+          if not re.search(rb'(?m)^\s*casp\s',asm):
+              raise RuntimeError('Missing 128-bit CASP')
+          anchor=b'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"'
+          if src.count(anchor)!=1 or b'sched_clutch.o_CFLAGS_ADD' in src:
+              raise RuntimeError('Unexpected scheduler flags')
+          line='EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD='+' '.join(flags)+'")'
+          script.write_bytes(src.replace(anchor,line.encode()+bytes([10])+anchor))
+          print('Verified CASP',line)
+          PY
+          bash -n UniXNU/scripts/build-xnu-4k-baseline.sh
+
       - name: Prepare installation
         working-directory: UniXNU
         env:
@@ -208,6 +237,29 @@ jobs:
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
+
+      - name: Preserve encrypted XNU failure log
+        id: xnu-log
+        if: failure() && steps.build-images.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$WORK_DIR" || true
+          log="$WORK_DIR/logs/kernel-bootstrap.log"
+          if [[ -s "$log" && ! -L "$log" ]]; then
+            age -r "$RECIPIENT" -o "$RUNNER_TEMP/kernel-bootstrap.log.age" "$log"
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "Kernel bootstrap log unavailable"
+          fi
+      - name: Upload encrypted XNU diagnostic
+        if: failure() && steps.xnu-log.outputs.ready == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-xnu-diagnostic
+          path: ${{ runner.temp }}/kernel-bootstrap.log.age
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Build root storage
         working-directory: UniXNU
