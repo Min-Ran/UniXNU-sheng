@@ -1,0 +1,137 @@
+name: sheng dualboot check
+on:
+  push:
+    branches: [sheng-dualboot]
+    paths: ['.github/workflows/dualboot-check.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            board.toml
+          sparse-checkout-cone-mode: false
+      - name: Check pinned sources and test in a temporary directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver=d9cdb02ce0f9a601224612cbbc791dc71c101801
+          core=6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          test "$(git rev-parse HEAD:drivers/ShengUfs)" = "$driver"
+          tmp=$(mktemp -d)
+          cp board.toml "$tmp/"
+          cd "$tmp"
+          get() { curl --fail --silent --show-error --retry 2 --max-time 60 "https://raw.githubusercontent.com/UniXNU/$1" -o "$2"; }
+          get "ShengUfs/$driver/RootLayout.h" RootLayout.h
+          get "ShengUfs/$driver/RootDiagnostics.h" RootDiagnostics.h
+          get "ShengUfs/$driver/tests/RootLayout.cpp" original.cpp
+          get "UniXNU/$core/scripts/unixnu/userdata.py" userdata.py
+          python3 -I - <<'PY'
+          """Run in a temporary build directory. Test synthetic inputs only."""
+          import contextlib, hashlib, json, struct, tomllib
+          from pathlib import Path
+          from types import SimpleNamespace
+          from subprocess import check_output
+
+          def read(file, blob):
+              assert check_output(['git','hash-object','--no-filters',file],text=True).strip()==blob, file
+              return Path(file).read_text(encoding='utf-8')
+
+          board=tomllib.loads(read('board.toml','968b9e0ed8d77b1f70453438ed24727fe04ea9f4'))
+          data=board['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']
+          assert data==135
+          driver=read('RootLayout.h','82851d629597231f6f6bedfe76f8be6c8b97c104')
+          read('RootDiagnostics.h','f8188dc225812b2a0c5a5e2f306344ab91b93144')
+          source=read('userdata.py','9a4f34a5ad46bc1e482acc34e85e7e3dd86f9c47')
+          def once(text,old,new):
+              if text.count(old)!=1: raise ValueError(old)
+              return text.replace(old,new)
+
+          driver=once(driver,'static const char wanted[] = "userdata";','static const char wanted[] = "unixnu";')
+          driver=driver.replace('"userdata"','"unixnu"').replace('userdata partition','unixnu partition').replace('userdata first block read','unixnu first block read')
+          Path('RootLayout.h').write_text(driver,encoding='utf-8',newline='\n')
+          source=once(source,"'userdata_bytes': capacity, 'flash_command': f'fastboot flash userdata {image}',",
+                      "'target_partition': 'unixnu', 'partition_bytes': capacity, 'required_bytes': total + (136 << 30),")
+          source=once(source,'    log(f\'flash it yourself with: {data["flash_command"]}\')','    log("Simulation only. No flash command generated.")')
+          source=once(source,'if total > capacity:', 'if capacity != (160 << 30) or total + (136 << 30) > capacity:')
+          source=source.replace('userdata-root.', 'unixnu-root.')
+          assert 'flash_command' not in source and 'fastboot flash' not in source
+          Path('generator-draft.txt').write_text(source,encoding='utf-8',newline='\n')
+
+          # Use the pinned writer with synthetic disk windows. No firmware, disk or device I/O.
+          class Sample:
+              remote=False
+              def __init__(self,ctx): pass
+              def member(self,name): return name
+              def disk_image(self,name): return Path(name)
+
+          ns=dict(Ipsw=Sample,Error=ValueError,log=lambda msg: None,
+                  sha256_file=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
+                  image_size=lambda p:4096, disk_blocks=lambda p,s:(bytes(s) for _ in range(1)),
+                  platform=SimpleNamespace(system=lambda:'Simulation'), MIB=1<<20,
+                  contextlib=contextlib, hashlib=hashlib, struct=struct, json=json, Path=Path)
+          exec(source[source.index('def paths('):source.index('def image_size(')] + source[source.index('def build('):],ns)
+          windows=[dict(name=n,component=n) for n in ['OS','SystemOS','App']]
+          Path('dummy.bin').write_bytes(bytes(4096))
+          spec=dict(first_lba=0,last_lba=(160<<18)-1,lba_bytes=4096,windows=windows)
+          ctx=SimpleNamespace(board={'userdata':spec},work=Path('simulation'),args=SimpleNamespace(object=[w['name']+'.vroot=dummy.bin' for w in windows]))
+          image=ns['build'](ctx)
+          report=json.loads(image.with_suffix('.json').read_text())
+          assert report['target_partition']=='unixnu' and report['required_bytes']<=160<<30 and 'flash_command' not in report
+          Path('sample.header').write_bytes(image.read_bytes()[:4096])
+          for size,gib in [(25<<30,160),(4096,232),(4096,159)]:
+              ns['image_size']=lambda p: size
+              spec['last_lba']=(gib<<18)-1
+              try: ns['build'](ctx)
+              except ValueError as err:
+                  assert 'larger than' in str(err)
+              else: raise RuntimeError('Invalid geometry accepted')
+          print('PASS: board, synthetic root and three objects, capacity guard, no flash command')
+
+          test=read('original.cpp','37fc89df9abcb452d0b78636a8055ef9de0a29ed')
+          test=test.replace('../Root','Root')
+          test=once(test,'i<8;++i)entries[56+2*i]="userdata"[i]','i<6;++i)entries[56+2*i]="unixnu"[i]')
+          test=test[:test.index('  if(argc==2)')] + r'''
+            const char *invalidNames[]={"userdata","unixnu2","unixn","UNIXNU","linux",""};
+
+            auto name=[](unsigned idx,const char *s){
+              uint8_t *p=entries+128*idx+56; memset(p,0,72);
+              for(unsigned j=0;s[j];++j)p[2*j]=s[j];
+            };
+            for(const char *bad: invalidNames){
+              expect([&]{name(0,bad);},false,0);
+              assert(reads==2);
+            }
+            for(unsigned order=0;order<2;++order){
+              fixture();
+              memcpy(entries+128,entries,128); entries[128+16]=3;
+              name(order,"userdata"); name(1-order,"unixnu");
+              put64(entries+128*order+40,100);
+              put64(entries+128*(1-order)+32,101);
+              userdata=101; checksums(); RootLayout layout; const char *why=nullptr;
+              assert(findRootLayout(&layout,&why) && !layout.manifestStatus);
+              assert(layout.userdataFirst==101 && layout.userdataLast==506);
+            }
+            puts("PASS: both GPT orders select unixnu; userdata alone and misleading names rejected before manifest read");
+
+            fixture();
+            FILE *sample=fopen("sample.header","rb"); assert(sample);
+            assert(fread(manifest,1,4096,sample)==4096); fclose(sample);
+            const uint64_t last=8+(160ULL<<18)-1;
+            put64(header+32,last+5);put64(header+48,last);put64(entries+40,last);
+            put32(header+88,rootCrc32(entries,4096));put32(header+16,rootCrc32(header,92,true));
+            RootLayout layout;const char *why=nullptr;
+            assert(findRootLayout(&layout,&why) && layout.manifestStatus==0);
+            assert(layout.windows==3 && layout.objects==3);
+            puts("PASS: driver parsed writer output on a synthetic 160 GiB partition");
+          ''' + test[test.rindex('  puts("PASS:'):]
+          Path('host.cpp').write_text(test,encoding='utf8')
+          PY
+          g++ -std=c++17 -UNDEBUG -O1 host.cpp -lcrypto -o check
+          ./check
+          echo "Synthetic tests only. No OS image built or uploaded." >> "$GITHUB_STEP_SUMMARY"
