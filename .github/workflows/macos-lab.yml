@@ -39,7 +39,7 @@ concurrency:
 jobs:
   images:
     if: github.ref == 'refs/heads/sheng-dualboot' && github.repository == 'Min-Ran/UniXNU-sheng'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
