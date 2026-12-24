@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       core_ref:
-        description: UniXNU core branch or commit (empty matches this branch if present, else main)
+        description: Leave blank (pinned core)
         type: string
         default: ""
       page_size:
@@ -16,9 +16,9 @@ on:
         description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "8gb"
       root_storage:
-        description: Build the userdata root image
+        description: Build the unixnu root image (required)
         type: boolean
         default: true
       export_build_inputs:
@@ -34,83 +34,49 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
+  group: sheng-dualboot-build
   cancel-in-progress: false
-
 jobs:
-  local-inputs:
-    if: inputs.export_build_inputs
-    uses: ./.github/workflows/export-kernel-cache.yml
-    with:
-      cache_key: ${{ inputs.kernel_cache_key }}
-      config_dir: ${{ inputs.page_size == '4k' && 'sheng_macos_4k' || 'sheng_macos' }}
-
   images:
-    if: ${{ !inputs.export_build_inputs }}
+    if: github.ref == 'refs/heads/sheng-dualboot' && github.repository == 'Min-Ran/UniXNU-sheng'
     runs-on: macos-26
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
-      GITHUB_TOKEN: ${{ github.token }}
-      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+      RECIPIENT: age1kmpfjhsvqfgwnvay6ya8hv9lxcww5gq72zvyfg7c9mjrmmyknvcslrudhj
     steps:
-      - name: Resolve refs and build target
-        id: refs
-        env:
-          INPUT_CORE_REF: ${{ inputs.core_ref }}
-          BRANCH_NAME: ${{ github.ref_name }}
-          PAGE_SIZE: ${{ inputs.page_size }}
-        run: |
-          resolve_ref() {
-            local repo="$1"
-            local override="$2"
-            if [ -n "$override" ]; then
-              echo "$override"
-              return
-            fi
-            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
-              echo "$BRANCH_NAME"
-            else
-              echo "main"
-            fi
-          }
-          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
-          CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
-          DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
-          {
-            echo "core_ref=$CORE_REF"
-            echo "nativemetal_ref=$NATIVEMETAL_REF"
-            echo "cfg_dir=$CFG_DIR"
-            echo "defconfig=$DEFCONFIG"
-            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
-          } >> "$GITHUB_OUTPUT"
-
+      - name: Validate manual inputs
+        if: inputs.core_ref != '' || inputs.page_size != '16k' || inputs.ram != '8gb' || !inputs.root_storage || inputs.export_build_inputs || inputs.kernel_cache_key != ''
+        run: exit 1
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           path: device
           submodules: recursive
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ steps.refs.outputs.core_ref }}
+          ref: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          persist-credentials: false
           path: UniXNU
           submodules: recursive
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          ref: 349bfcfeed21fd55cd4c430c852b0ff76539a725
+          persist-credentials: false
           path: NativeMetal
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
           ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          persist-credentials: false
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
@@ -135,23 +101,9 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Restore build inputs
-        id: build-cache
-        uses: actions/cache/restore@v4
-        with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
-
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+          brew install age dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
@@ -184,64 +136,80 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-      - name: Identify kernel SDK cache
-        id: kernel-sdk
-        env:
-          PAGE_SIZE: ${{ inputs.page_size }}
+      - name: Patch pinned driver and root writer for unixnu
         run: |
-          python3 - <<'PYTHON'
-          import hashlib, os, subprocess
+          test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 - <<'PY'
+          if not __debug__: raise RuntimeError("checks disabled")
+          import contextlib, hashlib, json, struct, tomllib
           from pathlib import Path
-          version = (
-              subprocess.check_output(['xcodebuild', '-version'])
-              + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
-              + os.environ['PAGE_SIZE'].encode()
-          )
-          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
-          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
-              output.write('key=' + key + '\n')
-          PYTHON
+          from types import SimpleNamespace
+          from subprocess import check_output
 
-      - name: Restore kernel compile records
-        id: kernel-cache
-        uses: actions/cache/restore@v4
-        with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
-          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
-            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
+          def read(file, blob):
+              assert check_output(['git','hash-object','--no-filters',file],text=True).strip()==blob, file
+              return Path(file).read_text(encoding='utf-8')
 
+          board=tomllib.loads(read('device/board.toml','968b9e0ed8d77b1f70453438ed24727fe04ea9f4'))
+          data=board['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']
+          assert data==135
+          driver=read('device/drivers/ShengUfs/RootLayout.h','82851d629597231f6f6bedfe76f8be6c8b97c104')
+          read('device/drivers/ShengUfs/RootDiagnostics.h','f8188dc225812b2a0c5a5e2f306344ab91b93144')
+          source=read('UniXNU/scripts/unixnu/userdata.py','9a4f34a5ad46bc1e482acc34e85e7e3dd86f9c47')
+          def once(text,old,new):
+              if text.count(old)!=1: raise ValueError(old)
+              return text.replace(old,new)
+
+          driver=once(driver,'static const char wanted[] = "userdata";','static const char wanted[] = "unixnu";')
+          driver=driver.replace('"userdata"','"unixnu"').replace('userdata partition','unixnu partition').replace('userdata first block read','unixnu first block read')
+          Path('device/drivers/ShengUfs/RootLayout.h').write_text(driver,encoding='utf-8',newline='\n')
+          source=once(source,"capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)", "capacity = 160 << 30  # planned unixnu size, no physical offsets")
+          source=once(source,"'userdata_bytes': capacity, 'flash_command': f'fastboot flash userdata {image}',",
+                      "'target_partition': 'unixnu', 'partition_bytes': capacity, 'required_bytes': total + (136 << 30),")
+          source=once(source,'    log(f\'flash it yourself with: {data["flash_command"]}\')','    log("unixnu image only. No flash command generated.")')
+          source=once(source,'if total > capacity:', 'if capacity != (160 << 30) or total + (136 << 30) > capacity:')
+          source=source.replace('userdata-root.', 'unixnu-root.')
+          assert 'flash_command' not in source and 'fastboot flash' not in source
+          Path('UniXNU/scripts/unixnu/userdata.py').write_text(source,encoding='utf-8',newline='\n')
+          PY
+      - name: Create disposable lab account credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          pw=$(openssl rand -hex 16)
+          chip=$(openssl rand -hex 4)
+          echo "::add-mask::$pw"
+          echo "::add-mask::$chip"
+          mkdir encrypted
+          printf 'user=unixnu\npassword=%s\nchip=%s\n' "$pw" "$chip" | age -r "$RECIPIENT" -o encrypted/account.txt.age
+          echo "UNIXNU_LAB_PASSWORD=$pw" >> "$GITHUB_ENV"
+          echo "UNIXNU_UNIQUE_CHIP_ID=$chip" >> "$GITHUB_ENV"
       - name: Prepare installation
         working-directory: UniXNU
         env:
-          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFCONFIG: sheng_macos_defconfig
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          if [ '${{ inputs.root_storage }}' = true ]; then
-            python3 ../device/scripts/prepare-macos-install.py
-          else
-            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
-          fi
+          python3 ../device/scripts/prepare-macos-install.py
 
       - name: Build images
         id: build-images
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: device
         run: |
           scripts/package.sh \
             --os macos-27 \
-            --page-size "${{ inputs.page_size }}" \
-            --ram "${{ inputs.ram }}" \
+            --page-size "16k" \
+            --ram "8gb" \
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
 
       - name: Build root storage
-        if: inputs.root_storage
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -257,57 +225,35 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Stage device artifacts
-        env:
-          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+      - name: Check kernel and image then encrypt
+        shell: bash
         run: |
-          mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
-            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
-          fi
-
+          set -euo pipefail
+          dest="$PWD/encrypted"
+          cd "$WORK_DIR"
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          if not __debug__: raise RuntimeError('checks disabled')
+          p=Path('userdata/unixnu-root.img')
+          r=json.loads(p.with_suffix('.json').read_text())
+          assert r['target_partition']=='unixnu' and 'flash_command' not in r
+          assert r['partition_bytes']==160<<30 and 0<p.stat().st_size==r['image_bytes']
+          assert r['required_bytes']==p.stat().st_size+(136<<30)<=160<<30
+          assert sorted(w['name'] for w in r['windows'])==['App','OS','SystemOS']
+          assert sorted(w['name'] for w in r['objects'])==['App.vroot','OS.vroot','SystemOS.vroot']
+          with p.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==r['image_sha256']
+          k=Path('kernel/kernel.macho').read_bytes()
+          assert b'duplicate unixnu partition' in k and b'duplicate userdata partition' not in k
+          for file in ('boot/boot-8gb.img','payload/payload.img','runtime/data.dbr','package.manifest.json'):
+              assert Path(file).stat().st_size>0,file
+          PY
+          tar -cf - boot/boot-8gb.img payload/payload.img kernel/kernel.macho runtime/data.dbr package.manifest.json userdata/unixnu-root.img userdata/unixnu-root.json | zstd -T0 -3 | age -r "$RECIPIENT" -o "$dest/sheng.tar.zst.age"
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
-          path: artifacts/
+          name: sheng-dualboot-8gb-encrypted
+          path: encrypted/*.age
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
-
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-logs-${{ inputs.page_size }}
-          path: |
-            UniXNU/out/sheng/*/*/logs/*.log
-            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
-          retention-days: 1
-
-      - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
-
-      - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
-            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
