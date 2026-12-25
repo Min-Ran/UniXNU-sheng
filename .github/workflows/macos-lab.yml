@@ -171,6 +171,14 @@ jobs:
           source=source.replace('userdata-root.', 'unixnu-root.')
           assert 'flash_command' not in source and 'fastboot flash' not in source
           Path('UniXNU/scripts/unixnu/userdata.py').write_text(source,encoding='utf-8',newline='\n')
+          cfg=Path('device/board.toml')
+          updated=once(cfg.read_text(encoding='utf8'), '"panic_screen" = true', '"panic_screen" = false')
+          expected=tomllib.loads(updated)
+          assert board['payload']['panic_screen'] is True
+          board['payload']['panic_screen']=False
+          assert expected==board and not expected['payload'].get('entry_probe_reset_delay')
+          cfg.write_text(updated,encoding='utf8',newline='\n')
+          print('Disabled optional panic screen and entry bars for this build only')
           PY
       - name: Create disposable lab account credentials
         run: |
