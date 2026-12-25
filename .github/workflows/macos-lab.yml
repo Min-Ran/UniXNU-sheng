@@ -213,6 +213,43 @@ jobs:
           PY
           bash -n UniXNU/scripts/build-xnu-4k-baseline.sh
 
+      - name: Check Apple Clang warning support for XNU drivers
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re,subprocess
+          flag='-Wno-unnecessary-virtual-specifier'
+          def patch(p):
+              old=p.read_text(encoding='utf8')
+              if flag not in old: return False
+              if p.suffix=='.py':
+                  item=r'''(["'])'''+re.escape(flag)+r'''\1'''
+                  new=re.sub(item+r'[ \t]*,','',old)
+                  new=re.sub(r',\s*'+item,'',new)
+                  if old!=new: compile(new,str(p),'exec')
+              else:
+                  new=old.replace(' '+flag+' ',' ')
+              if new==old: return False
+              if new.count('-Werror')!=old.count('-Werror'): raise RuntimeError(str(p))
+              p.write_text(new,encoding='utf8',newline='\n')
+              print('Removed unsupported warning option in',p)
+              return True
+          cc=['xcrun','--sdk','iphoneos','clang++','-arch','arm64','-Werror','-fsyntax-only','-x','c++','-']
+          subprocess.run(cc,input=b'int probe;',check=True)
+          probe=subprocess.run(cc[:-1]+[flag,'-'],input=b'int probe;',stderr=subprocess.PIPE)
+          if probe.returncode:
+              if b'unknown warning option' not in probe.stderr or flag.encode() not in probe.stderr:
+                  raise RuntimeError(probe.stderr.decode(errors='replace'))
+              for root in ('UniXNU','device'):
+                  for p in (Path(root)/'scripts').rglob('*'):
+                      if p.suffix in ('.py','.sh') and p.is_file() and not p.is_symlink(): patch(p)
+              for name in ('build-arm-driver.py','build-xnu-4k-baseline.sh'):
+                  if flag in (Path('UniXNU/scripts')/name).read_text(): raise RuntimeError(name)
+          else:
+              print('Xcode supports this warning option')
+          PY
+          bash -n UniXNU/scripts/build-xnu-4k-baseline.sh
+
       - name: Prepare installation
         working-directory: UniXNU
         env:
@@ -230,13 +267,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         working-directory: device
         run: |
+          set -eo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/$WORK_DIR/logs"
           scripts/package.sh \
             --os macos-27 \
             --page-size "16k" \
             --ram "8gb" \
             --gpu-backend native \
             --unixnu ../UniXNU \
-            --uefi ../uefi-sheng
+            --uefi ../uefi-sheng 2>&1 | tee "$GITHUB_WORKSPACE/$WORK_DIR/logs/package-console.log"
 
       - name: Preserve encrypted XNU failure log
         id: xnu-log
@@ -245,19 +284,15 @@ jobs:
         run: |
           set -euo pipefail
           df -h "$WORK_DIR" || true
-          log="$WORK_DIR/logs/kernel-bootstrap.log"
-          if [[ -s "$log" && ! -L "$log" ]]; then
-            age -r "$RECIPIENT" -o "$RUNNER_TEMP/kernel-bootstrap.log.age" "$log"
-            echo "ready=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "Kernel bootstrap log unavailable"
-          fi
+          test -d "$WORK_DIR/logs"
+          tar -C "$WORK_DIR" -czf - logs | age -r "$RECIPIENT" -o "$RUNNER_TEMP/build-logs.tar.gz.age"
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
       - name: Upload encrypted XNU diagnostic
         if: failure() && steps.xnu-log.outputs.ready == 'yes'
         uses: actions/upload-artifact@v4
         with:
           name: sheng-xnu-diagnostic
-          path: ${{ runner.temp }}/kernel-bootstrap.log.age
+          path: ${{ runner.temp }}/build-logs.tar.gz.age
           if-no-files-found: error
           retention-days: 1
 
