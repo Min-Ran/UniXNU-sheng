@@ -304,47 +304,144 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Build root storage
-        working-directory: UniXNU
-        run: |
-          python3 - <<'PY'
-          import subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from unixnu.cli import parser
-          from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
-          PY
-
-      - name: Check kernel and image then encrypt
+      - name: Release temporary compiler outputs on hosted runner
         shell: bash
         run: |
           set -euo pipefail
-          dest="$PWD/encrypted"
-          cd "$WORK_DIR"
+          df -h .
           python3 - <<'PY'
-          import hashlib, json
+          import os, shutil
+          from pathlib import Path
+          base = Path.cwd().resolve()
+          if base != Path(os.environ['GITHUB_WORKSPACE']).resolve():
+              raise RuntimeError('unexpected workspace')
+          work = base / os.environ['WORK_DIR']
+          for rel in ('tree/build/xnu', 'tree/.cache/xnu-work'):
+              p = work / rel
+              if p.is_dir() and p.resolve() == p and p.is_relative_to(base):
+                  print('Removing temporary compiler directory', p)
+                  shutil.rmtree(p)
+          PY
+          df -h .
+
+      - name: Stream root storage, verify and encrypt
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$GITHUB_WORKSPACE/encrypted/sheng.tar.zst.age"
+          python3 - 3>&1 1>&2 <<'PY' | zstd -T2 -3 -c | age -r "$RECIPIENT" -o "$dest"
+          import contextlib, hashlib, io, json, os, sys, tarfile
           from pathlib import Path
           if not __debug__: raise RuntimeError('checks disabled')
-          p=Path('userdata/unixnu-root.img')
-          r=json.loads(p.with_suffix('.json').read_text())
-          assert r['target_partition']=='unixnu' and 'flash_command' not in r
-          assert r['partition_bytes']==160<<30 and 0<p.stat().st_size==r['image_bytes']
-          assert r['required_bytes']==p.stat().st_size+(136<<30)<=160<<30
-          assert sorted(w['name'] for w in r['windows'])==['App','OS','SystemOS']
-          assert sorted(w['name'] for w in r['objects'])==['App.vroot','OS.vroot','SystemOS.vroot']
-          with p.open('rb') as f:
-              assert hashlib.file_digest(f,'sha256').hexdigest()==r['image_sha256']
-          k=Path('kernel/kernel.macho').read_bytes()
+
+          class Reader(io.RawIOBase):
+              def __init__(self, chunks):
+                  self.chunks = chunks
+                  self.pending = memoryview(b'')
+                  self.digest = hashlib.sha256()
+              def readable(self):
+                  return True
+              def readinto(self, buf):
+                  while not self.pending:
+                      chunk = next(self.chunks, None)
+                      if chunk is None:
+                          return 0
+                      self.pending = memoryview(chunk)
+                  n = min(len(self.pending), len(buf))
+                  buf[:n] = self.pending[:n]
+                  self.digest.update(self.pending[:n])
+                  self.pending = self.pending[n:]
+                  return n
+
+          def stream_root(header, sources, objects, entries, object_entries, total):
+              assert len(header) == 4096 and header[:8] == b'SHNGROOT'
+              assert hashlib.sha256(header[:4064]).digest() == header[4064:]
+              assert 0 < total <= 24 << 30 and total % userdata.MIB == 0
+              assert sorted(e[0] for e in entries) == ['App','OS','SystemOS']
+              assert sorted(e[0] for e in object_entries) == ['App.vroot','OS.vroot','SystemOS.vroot']
+              def blocks():
+                  yield header
+                  pos = len(header)
+                  for i, (name, offset, size, expected) in enumerate(entries + object_entries):
+                      assert 0 <= offset-pos <= userdata.MIB and size > 0
+                      yield bytes(offset-pos)
+                      digest = hashlib.sha256()
+                      count = 0
+                      if i < len(entries):
+                          label, dmg = sources[i]
+                          chunks = userdata.disk_blocks(dmg, size)
+                      else:
+                          label, _, _, path, skip = objects[i-len(entries)]
+                          with path.open('rb') as f:
+                              f.seek(skip)
+                              chunks = iter([f.read(size)])
+                      assert label == name
+                      with contextlib.ExitStack() as stack:
+                          if hasattr(chunks, 'close'):
+                              stack.callback(chunks.close)
+                          for data in chunks:
+                              count += len(data)
+                              digest.update(data)
+                              yield data
+                      if count != size or digest.digest() != expected:
+                          raise ValueError('input changed while streaming ' + name)
+                      pos = offset+size
+                  assert 0 <= total-pos < userdata.MIB
+                  yield bytes(total-pos)
+              info = tarfile.TarInfo('userdata/unixnu-root.img')
+              info.size = total
+              with contextlib.closing(blocks()) as chunks, Reader(chunks) as raw:
+                  with io.BufferedReader(raw, 1<<20) as reader:
+                      archive.addfile(info, reader)
+                      if reader.read(1):
+                          raise ValueError('oversized image')
+                      return raw.digest.hexdigest()
+
+          def adapt(source):
+              # Keep the pinned layout and first-pass hashes. Replace disk writes with a second read.
+              start = source.index("    with image.open('wb') as target:")
+              end = source.index("    data = {'image_bytes': total", start)
+              body = source[start:end]
+              assert body.count('target.') == 7
+              body = ''.join(line[4:] for line in body.splitlines(True)[1:] if not line.lstrip().startswith('target.'))
+              assert 'target.' not in body and source[end:].count('sha256_file(image)') == 1
+              return source[:start] + body + source[end:].replace('sha256_file(image)',
+                  'stream_root(header, sources, objects, entries, object_entries, total)')
+
+          sys.path.insert(0, 'scripts')
+          writer = Path('scripts/unixnu/userdata.py')
+          writer.write_text(adapt(writer.read_text()), encoding='utf8')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu import userdata
+          userdata.stream_root = stream_root
+          ctx = Context(parser().parse_args(['build','userdata','-D','../device','--os','macos-27']))
+          ctx.args.object = [f"{w['name']}.vroot={ctx.tree}/build/verified-root-{w['name']}/hashes.bin"
+                             for w in ctx.board['userdata']['windows']]
+          work = Path(os.environ['GITHUB_WORKSPACE']) / os.environ['WORK_DIR']
+          assert work.resolve() == ctx.work.resolve()
+          files = ('boot/boot-8gb.img','payload/payload.img','kernel/kernel.macho','runtime/data.dbr','package.manifest.json')
+          for name in files:
+              assert (work/name).is_file() and (work/name).stat().st_size > 0, name
+          k = (work/'kernel/kernel.macho').read_bytes()
           assert b'duplicate unixnu partition' in k and b'duplicate userdata partition' not in k
-          for file in ('boot/boot-8gb.img','payload/payload.img','runtime/data.dbr','package.manifest.json'):
-              assert Path(file).stat().st_size>0,file
+          del k
+          with os.fdopen(3,'wb') as pipe, tarfile.open(fileobj=pipe, mode='w|', format=tarfile.GNU_FORMAT,
+                  dereference=True, bufsize=1<<20, copybufsize=1<<20) as archive:
+              for name in files:
+                  archive.add(work/name, arcname=name, recursive=False)
+              userdata.build(ctx)
+              report = work/'userdata/unixnu-root.json'
+              r = json.loads(report.read_text())
+              assert r['target_partition']=='unixnu' and 'flash_command' not in r
+              assert r['partition_bytes']==160<<30 and 0 < r['image_bytes']
+              assert r['required_bytes']==r['image_bytes']+(136<<30)<=160<<30
+              archive.add(report, arcname='userdata/unixnu-root.json', recursive=False)
+              print('Root image bytes and SHA256',r['image_bytes'],r['image_sha256'])
           PY
-          tar -cf - boot/boot-8gb.img payload/payload.img kernel/kernel.macho runtime/data.dbr package.manifest.json userdata/unixnu-root.img userdata/unixnu-root.json | zstd -T0 -3 | age -r "$RECIPIENT" -o "$dest/sheng.tar.zst.age"
+          test -s "$dest"
+          df -h .
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-dualboot-8gb-encrypted
